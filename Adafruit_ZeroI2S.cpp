@@ -108,6 +108,64 @@ bool Adafruit_ZeroI2S::begin(I2SSlotSize width, int fs_freq, int mck_mult) {
   // divider.
   uint32_t gclkval = GCLK_PCHCTRL_GEN_GCLK1_Val;
   uint32_t gclkFreq = VARIANT_GCLK1_FREQ;
+
+
+  bool is441kFamily = (44100 % fs_freq == 0);
+  bool is48kFamily = (48000 % fs_freq == 0);
+  // (Higher rates can't use this setup.)
+
+  if (is441kFamily || is48kFamily) {
+      // Enable the external 32768 Hz crystal
+      if (!OSC32KCTRL->XOSC32K.bit.ENABLE) {
+          OSC32KCTRL->XOSC32K.bit.CGM = OSC32KCTRL_XOSC32K_CGM_XT_Val;
+          OSC32KCTRL->XOSC32K.bit.XTALEN = 1;
+          OSC32KCTRL->XOSC32K.bit.EN32K = 1;
+          OSC32KCTRL->XOSC32K.bit.ENABLE = 1;
+          while (!OSC32KCTRL->STATUS.bit.XOSC32KRDY);
+      }
+
+      // Calculate DPLL multipliers
+      // freq = 32768 * (ldr + 1 + frac/32)
+      // Needs to be 96 MHz - 200 MHz per DPLL device specs
+
+      // Then we divide it down using the GCLK divider to produce a
+      // clock at 256 times the sample rate, which is manageable for
+      // the 6-bit I2S clock dividers.
+
+      uint16_t ldr;
+      uint8_t frac;
+      uint32_t gclkdiv;
+
+      if (is441kFamily) {
+          ldr = 3099;
+          frac = 25;
+          gclkdiv = 9;
+          gclkFreq = 44100 * 256;
+      } else {
+          ldr = 2999;
+          frac = 0;
+          gclkdiv = 8;
+          gclkFreq = 48000 * 256;
+      }
+
+      OSCCTRL->Dpll[1].DPLLCTRLA.bit.ENABLE = 0;
+      while (OSCCTRL->Dpll[1].DPLLSTATUS.bit.CLKRDY);
+
+      // Configure DPLL1
+      OSCCTRL->Dpll[1].DPLLRATIO.reg = OSCCTRL_DPLLRATIO_LDRFRAC(frac) | OSCCTRL_DPLLRATIO_LDR(ldr);
+      while (OSCCTRL->Dpll[1].DPLLSYNCBUSY.bit.DPLLRATIO);
+      OSCCTRL->Dpll[1].DPLLCTRLB.reg = OSCCTRL_DPLLCTRLB_REFCLK_XOSC32 | OSCCTRL_DPLLCTRLB_LBYPASS;
+      OSCCTRL->Dpll[1].DPLLCTRLA.reg = OSCCTRL_DPLLCTRLA_ENABLE;
+
+      while (!(OSCCTRL->Dpll[1].DPLLSTATUS.bit.LOCK || OSCCTRL->Dpll[1].DPLLSTATUS.bit.CLKRDY));
+
+      // Route to GCLK6
+      GCLK->GENCTRL[6].reg = GCLK_GENCTRL_SRC_DPLL1 | GCLK_GENCTRL_IDC | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_DIV(gclkdiv);
+      while (GCLK->SYNCBUSY.bit.GENCTRL6);
+
+      gclkval = GCLK_PCHCTRL_GEN_GCLK6_Val;
+  }
+
   uint32_t mckoutdiv =
       max((gclkFreq + (nominalMckFreq / 2)) / nominalMckFreq, 1);
   if (mckoutdiv > 64) {
